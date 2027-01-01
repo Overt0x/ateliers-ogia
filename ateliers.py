@@ -12,6 +12,7 @@ import datetime as dt
 import email.utils
 import getpass
 import html
+import http.client
 import http.cookiejar
 import json
 import os
@@ -22,9 +23,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 
 SSO = "https://steloi.keewi.net"
@@ -46,6 +49,10 @@ JOURNAL = DOSSIER / "journal.txt"
 
 class Bloque(Exception):
     """Le site demande quelque chose que seul l'utilisateur peut faire."""
+
+
+class SessionPerdue(Exception):
+    """OGIA ne nous reconnaît plus : il faut se reconnecter."""
 
 
 def noter(texte):
@@ -108,22 +115,88 @@ def lire_ateliers(page, per):
 
 
 class Site:
+    """Les connexions restent ouvertes d'une requête à l'autre, une par fil d'exécution et par serveur."""
+
     def __init__(self):
-        jar = http.cookiejar.CookieJar()
-        self.ouvreur = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-        self.ouvreur.addheaders = [("User-Agent", "ateliers-perso/1.0")]
-        self.decalage = 0.0  # heure du serveur moins heure du PC, en secondes
+        self.cookies = http.cookiejar.CookieJar()
+        self.local = threading.local()
+        self.verrou = threading.Lock()
+        self.ecart = (-float("inf"), float("inf"))  # bornes de : heure d'OGIA moins heure du PC
+        self.numero = None
+
+    def connecter(self, adresse):
+        """Ouvre d'avance la connexion de ce fil."""
+        connexions = self.local.__dict__.setdefault("connexions", {})
+        morceaux = urllib.parse.urlsplit(adresse)
+        cle = (morceaux.scheme, morceaux.netloc)
+        if cle not in connexions:
+            classe = http.client.HTTPSConnection if morceaux.scheme == "https" else http.client.HTTPConnection
+            connexions[cle] = classe(morceaux.netloc, timeout=15)
+        if connexions[cle].sock is None:
+            connexions[cle].connect()
+        return connexions[cle]
+
+    def echanger(self, url, corps):
+        requete = urllib.request.Request(url, data=corps, headers={"User-Agent": "ateliers-perso/1.0"})
+        if corps is not None:
+            requete.add_header("Content-Type", "application/x-www-form-urlencoded")
+        self.cookies.add_cookie_header(requete)
+        for essai_ in (1, 2):
+            connexion = None
+            try:
+                connexion = self.connecter(url)
+                avant = time.time()
+                connexion.request(requete.get_method(), requete.selector, corps, dict(requete.header_items()))
+                reponse = connexion.getresponse()
+                apres = time.time()
+                contenu = reponse.read()
+                break
+            except (ConnectionError, http.client.BadStatusLine):
+                # Le serveur a fermé une connexion restée inactive : on la rouvre une fois.
+                if connexion:
+                    connexion.close()
+                if essai_ == 2:
+                    raise
+            except Exception:
+                if connexion:
+                    connexion.close()
+                raise
+        self.cookies.extract_cookies(reponse, requete)
+        if url.startswith(OGIA) and reponse.headers.get("Date"):
+            self.regler(email.utils.parsedate_to_datetime(reponse.headers["Date"]).timestamp(), avant, apres)
+        return reponse, contenu.decode("utf-8", "replace")
 
     def demander(self, url, donnees=None):
         corps = urllib.parse.urlencode(donnees).encode() if donnees else None
-        with self.ouvreur.open(url, data=corps, timeout=15) as r:
-            date = r.headers.get("Date")
-            if date:
-                self.decalage = email.utils.parsedate_to_datetime(date).timestamp() + 0.5 - time.time()
-            return r.geturl(), r.read().decode("utf-8", "replace")
+        for _ in range(10):
+            reponse, page = self.echanger(url, corps)
+            if reponse.status in (301, 302, 303, 307, 308) and reponse.headers.get("Location"):
+                url = urllib.parse.urljoin(url, reponse.headers["Location"])
+                corps = corps if reponse.status in (307, 308) else None
+            elif reponse.status >= 400:
+                raise OSError(f"le site répond {reponse.status}")
+            else:
+                return url, page
+        raise OSError("trop de redirections")
+
+    def regler(self, date, avant, apres):
+        """L'en-tête Date est à la seconde près ; chaque réponse resserre l'encadrement de l'écart d'horloge."""
+        with self.verrou:
+            bas, haut = date - apres, date + 1 - avant
+            if max(bas, self.ecart[0]) <= min(haut, self.ecart[1]):
+                bas, haut = max(bas, self.ecart[0]), min(haut, self.ecart[1])
+            self.ecart = (bas, haut)  # encadrement incompatible : l'horloge du PC a bougé, on repart de zéro
 
     def maintenant(self):
-        return time.time() + self.decalage
+        bas, haut = self.ecart
+        return time.time() + ((bas + haut) / 2 if haut - bas < 60 else 0)
+
+    def ogia(self, chemin, donnees=None):
+        """Une page d'OGIA. Session expirée : le site répond 200 avec un simple renvoi vers login.php."""
+        url, page = self.demander(f"{OGIA}/{chemin}", donnees)
+        if not url.startswith(OGIA) or "connexion.php" in url or "login.php" in url or re.search(r"location\.href\s*=\s*[\"']login\.php", page):
+            raise SessionPerdue("session OGIA expirée")
+        return page
 
     def suivre(self, url, page):
         """Suit les renvois écrits dans la page (balise, script ou formulaire envoyé tout seul)."""
@@ -152,35 +225,38 @@ class Site:
         if reponse.get("email_verify") or reponse.get("mdp_faible"):
             raise Bloque("Le site demande une action sur votre compte : connectez-vous à la main.")
         arrivee, renvoi = self.suivre(*self.demander(f"{SSO}/sso-login.php?ext=ogia&fresh=1"))
-        url, page = self.demander(f"{OGIA}/etudiant.php")
-        if "connexion" in url or "sso-login" in url:
+        try:
+            self.ogia("etudiant.php")
+        except SessionPerdue:
             # Pour le diagnostic : la page reçue, sans les longues suites de caractères (jetons).
             noter(f"Renvoi arrivé sur {arrivee.split('?')[0]} : " + " ".join(re.sub(r"[A-Za-z0-9_+=-]{20,}", "…", renvoi).split())[:600])
             raise Bloque("La connexion a réussi chez keewi mais OGIA ne l'a pas prise en compte.")
 
     def grille(self, periode):
-        return self.demander(f"{OGIA}/semaine.php?periode={periode}")[1]
+        return self.ogia(f"semaine.php?periode={periode}")
 
     def eleve(self):
-        trouve = re.search(r"inscription\('(\d+)'", self.grille(PERIODES[0]))
-        if not trouve:
-            raise Bloque("Numéro d'élève introuvable : la page des ateliers a changé ou la session est fermée.")
-        return trouve[1]
+        # Une période déjà remplie n'a plus de créneau libre où lire le numéro : on regarde les deux.
+        for periode in PERIODES if not self.numero else ():
+            trouve = re.search(r"(?:inscription|supp)\(\s*'?(\d+)'?\s*,", self.grille(periode))
+            if trouve:
+                self.numero = trouve[1]
+                break
+        if not self.numero:
+            raise Bloque("Numéro d'élève introuvable : la page des ateliers a changé.")
+        return self.numero
 
     def catalogue(self, eleve):
-        liste = []
-        for periode in PERIODES:
-            grille = self.grille(periode)
-            for lettre in CRENEAUX:
-                per = periode + lettre
-                # Seuls les créneaux libres de la grille sont proposés.
-                if re.search(rf"inscription\('\d+','{per}'", grille):
-                    liste += lire_ateliers(self.demander(f"{OGIA}/choix.php?idel={eleve}&per={per}")[1], per)
-        return liste
+        # Seuls les créneaux libres de la grille sont proposés.
+        with ThreadPoolExecutor(4) as fils:
+            grilles = dict(zip(PERIODES, fils.map(self.grille, PERIODES)))
+            libres = [p + c for p in PERIODES for c in CRENEAUX if re.search(rf"inscription\('\d+','{p + c}'", grilles[p])]
+            pages = fils.map(lambda per: self.ogia(f"choix.php?idel={eleve}&per={per}"), libres)
+            return [a for per, page in zip(libres, pages) for a in lire_ateliers(page, per)]
 
     def inscrire(self, eleve, atelier):
         """Rend le message de refus du site, ou une chaîne vide."""
-        _, reponse = self.demander(f"{OGIA}/sql-fct/insc2sql.php", {"id": atelier["id"], "per": atelier["per"], "idel": eleve, "action": 1})
+        reponse = self.ogia("sql-fct/insc2sql.php", {"id": atelier["id"], "per": atelier["per"], "idel": eleve, "action": 1})
         morceaux = reponse.split("@@@")
         return re.sub(r"<[^>]+>", " ", html.unescape(morceaux[1])).strip() if len(morceaux) > 1 else ""
 
@@ -294,6 +370,7 @@ def attendre(site, instant):
 
 def connexion_tenace(site, jusqua):
     """Réessaie tant que le réseau ou le site flanche ; un blocage du site remonte tout de suite."""
+    pause = 5
     while True:
         try:
             site.connexion()
@@ -301,37 +378,73 @@ def connexion_tenace(site, jusqua):
         except Bloque:
             raise
         except Exception as e:
-            noter(f"Connexion à réessayer : {type(e).__name__}")
+            noter(f"Connexion à réessayer : {type(e).__name__} {e}")
             if site.maintenant() > jusqua:
                 raise
-            time.sleep(5)
+            time.sleep(pause)
+            pause = min(pause * 2, 30)
 
 
-def inscrire_tout(site, eleve, choix, duree):
+def rester_eveille():
+    """Réveillé par une tâche, Windows se rendort après 2 minutes : on l'en empêche jusqu'à la fin du programme."""
+    ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
+
+
+def deja_inscrits(site, ateliers):
+    grilles = {p: site.grille(p) for p in {a["per"][0] for a in ateliers}}
+    return [a for a in ateliers if site.inscrit(grilles[a["per"][0]], a)]
+
+
+def inscrire_tout(site, eleve, choix, duree, fils):
     restants, refus, prochain = list(choix), {}, {}
     ouverture = OUVERTURE.timestamp()
     fin = max(site.maintenant(), ouverture) + duree
-    while restants and site.maintenant() < fin:
+    controle = 0
+
+    def envoyer(a):
         try:
-            envois = [a for a in restants if site.maintenant() >= prochain.get(a["per"], 0)]
-            for a in envois:
-                refus[a["per"]] = message = site.inscrire(eleve, a)
-                noter(f"{a['per']} {a['titre']} : {message or 'demande envoyée'}")
-                # Refus : on insiste les 20 premières secondes, puis plus calmement. Acceptée : on laisse le temps de vérifier.
-                prochain[a["per"]] = site.maintenant() + (5 if not message else 0.5 if site.maintenant() < ouverture + 20 else 3)
-            if envois:
-                grilles = {p: site.grille(p) for p in {a["per"][0] for a in restants}}
-                restants = [a for a in restants if not site.inscrit(grilles[a["per"][0]], a)]
-        except Exception as e:  # coupure, session fermée : on se reconnecte
-            noter(f"Nouvel essai après {type(e).__name__}")
+            return site.inscrire(eleve, a)
+        except Exception as e:
+            return e
+
+    while restants and site.maintenant() < fin:
+        envois = [a for a in restants if site.maintenant() >= prochain.get(a["per"], 0)]
+        perdue = a_verifier = False
+        # Toutes les demandes partent en même temps : le site met environ 0,4 s à répondre à chacune.
+        for a, resultat in zip(envois, fils.map(envoyer, envois)):
+            instant = site.maintenant()
+            if isinstance(resultat, Exception):
+                perdue = perdue or isinstance(resultat, SessionPerdue)
+                refus[a["per"]], attente = f"{type(resultat).__name__} {resultat}", 1
+                a_verifier = True  # la demande a pu passer malgré la coupure
+            elif resultat:
+                # On insiste les 20 premières secondes, puis plus calmement.
+                refus[a["per"]], attente = resultat, 0.5 if instant < ouverture + 20 else 3
+            else:
+                refus[a["per"]], attente = "", 5
+                a_verifier = True
+            prochain[a["per"]] = instant + attente
+            noter(f"{a['per']} {a['titre']} : {refus[a['per']] or 'demande envoyée'}")
+        try:
+            if perdue:
+                raise SessionPerdue
+            if a_verifier or site.maintenant() >= controle:
+                faits = deja_inscrits(site, restants)
+                restants = [a for a in restants if a not in faits]
+                controle = site.maintenant() + 5
+        except SessionPerdue:
+            noter("Session expirée, reconnexion")
             try:
                 eleve = connexion_tenace(site, fin)
-            except Bloque as blocage:
-                noter(str(blocage))
+                prochain.clear()
+            except Exception as e:
+                noter(str(e))
                 break
+        except Exception as e:  # coupure passagère : inutile de se reconnecter
+            noter(f"Vérification à refaire : {type(e).__name__} {e}")
         if all(re.search(r"complet|plus de place", refus.get(a["per"], ""), re.I) for a in restants):
             break
-        time.sleep(0.2)
+        time.sleep(0.1)
     return restants, refus
 
 
@@ -340,20 +453,41 @@ def inscrire(duree=180):
     site = Site()
     ouverture = OUVERTURE.timestamp()
     if ouverture - time.time() > 3600:
-        raise Bloque("L'inscription se lance le 30/01 à partir de 11:00 au plus tôt.")
+        raise Bloque(f"L'inscription se lance le {OUVERTURE:%d/%m} dans l'heure qui précède l'ouverture, au plus tôt.")
     if not choix:
-        raise Bloque("Aucun choix enregistré : inscrivez-vous à la main à 12:00, ou lancez « choisir » puis « inscrire ».")
-    connexion_tenace(site, ouverture)  # à 11:55 : s'il y a un blocage, vous avez le temps d'agir
+        raise Bloque("Aucun choix enregistré : inscrivez-vous à la main à l'ouverture, ou lancez « choisir » puis « inscrire ».")
+    rester_eveille()
+    eleve = connexion_tenace(site, ouverture)  # à 11:55 : s'il y a un blocage, vous avez le temps d'agir
     attendre(site, ouverture - 25)
-    eleve = connexion_tenace(site, ouverture + duree)  # session neuve pour l'ouverture
-    attendre(site, ouverture - 0.5)
-    restants, refus = inscrire_tout(site, eleve, choix, duree)
+    try:
+        # La session ouverte est gardée : se reconnecter pour rien risquerait une vérification anti-robot.
+        restants = [a for a in choix if a not in deja_inscrits(site, choix)]
+    except SessionPerdue:
+        eleve, restants = connexion_tenace(site, ouverture + duree), choix
+    except Exception as e:
+        noter(f"Contrôle avant l'ouverture : {type(e).__name__} {e}")
+        restants = choix
+    with ThreadPoolExecutor(len(choix)) as fils:
+        attendre(site, ouverture - 3)
+        depart = threading.Barrier(len(choix))
+
+        def preparer(_):  # une connexion prête par demande
+            try:
+                depart.wait(5)
+                site.connecter(OGIA)
+            except Exception:
+                pass  # elle sera rouverte à l'envoi
+
+        list(fils.map(preparer, choix))
+        attendre(site, ouverture)
+        restants, refus = inscrire_tout(site, eleve, restants, duree, fils)
     reussis = [a for a in choix if a not in restants]
     if not restants:
         texte = "Inscriptions confirmées :\n" + resume(reussis)
         noter(texte)
-        effacer()
-        avertir("Ateliers réservés", texte + "\n\nLe programme, vos identifiants et ses tâches ont été supprimés de ce PC.")
+        reste = effacer()
+        avertir("Ateliers réservés", texte + ("\n\nÀ supprimer à la main : " + ", ".join(reste) if reste
+                                             else "\n\nLe programme, vos identifiants et ses tâches ont été supprimés de ce PC."))
     else:
         texte = ("Réservés :\n" + (resume(reussis) or "aucun") + "\n\nNON réservés, à faire à la main maintenant :\n"
                  + "\n".join(f"{resume([a])} ({refus.get(a['per']) or 'pas confirmé'})" for a in restants))
@@ -365,11 +499,19 @@ def inscrire(duree=180):
 
 def planifier():
     python = pathlib.Path(sys.executable).with_name("pythonw.exe")
+
+    def ps(valeur):  # entre apostrophes pour PowerShell
+        return "'" + str(valeur).replace("'", "''") + "'"
+
     heures = {"choisir": OUVERTURE - dt.timedelta(days=1), "inscrire": OUVERTURE - dt.timedelta(minutes=5)}
     for action, nom in TACHES.items():
+        if heures[action] < dt.datetime.now(dt.timezone.utc):
+            print(f"L'heure de la tâche « {action} » est passée : lancez « python ateliers.py {action} » vous-même.")
+            continue
         quand = heures[action].astimezone().strftime("%Y-%m-%dT%H:%M:%S")
+        argument = f'"{pathlib.Path(__file__).resolve()}" {action}'
         script = f"""$ErrorActionPreference = 'Stop'
-$a = New-ScheduledTaskAction -Execute '{python}' -Argument '"{pathlib.Path(__file__).resolve()}" {action}' -WorkingDirectory '{DOSSIER}'
+$a = New-ScheduledTaskAction -Execute {ps(python)} -Argument {ps(argument)} -WorkingDirectory {ps(DOSSIER)}
 $t = New-ScheduledTaskTrigger -Once -At '{quand}'
 $s = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 23)
 Register-ScheduledTask -TaskName '{nom}' -Action $a -Trigger $t -Settings $s -Force | Out-Null"""
@@ -378,35 +520,49 @@ Register-ScheduledTask -TaskName '{nom}' -Action $a -Trigger $t -Settings $s -Fo
 
 
 def effacer():
+    """Supprime tâches et fichiers ; rend la liste de ce qui n'a pas pu l'être."""
     for nom in TACHES.values():
         subprocess.run(["schtasks", "/Delete", "/TN", nom, "/F"], capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     os.chdir(tempfile.gettempdir())
-
-    def forcer(fonction, chemin, _):
-        os.chmod(chemin, stat.S_IWRITE)
-        fonction(chemin)
-
     # Liste fermée : rien d'autre que les fichiers de ce programme n'est supprimé.
-    for nom in ("identifiants.bin", "choix.json", "journal.txt", "README.md", "test_ateliers.py", ".gitignore", "ateliers.py", "__pycache__", ".git"):
+    noms = ["identifiants.bin", "choix.json", "journal.txt", "test_ateliers.py", "ateliers.py", "__pycache__"]
+    communs = ["README.md", ".gitignore", ".git"]
+    if all(f.name in noms + communs for f in DOSSIER.iterdir()):
+        noms += communs  # dossier partagé avec autre chose : ces fichiers-là peuvent être à un autre projet
+    reste = []
+    for nom in noms:
         chemin = DOSSIER / nom
-        if chemin.is_dir():
-            shutil.rmtree(chemin, onerror=forcer)
-        elif chemin.exists():
-            chemin.unlink()
+        try:
+            if chemin.is_dir():
+                for f in chemin.rglob("*"):  # Git met ses fichiers en lecture seule
+                    os.chmod(f, stat.S_IWRITE)
+                shutil.rmtree(chemin)
+            elif chemin.exists():
+                chemin.unlink()
+        except OSError:
+            reste.append(str(chemin))
     try:
         DOSSIER.rmdir()  # ne réussit que si le dossier est vide
     except OSError:
         pass
+    return reste
 
 
 def installer():
     print("Identifiants keewi (le mot de passe ne s'affiche pas pendant la saisie).")
-    garder_identifiants(input("Identifiant : ").strip(), getpass.getpass("Mot de passe : "))
+    identifiant, mot_de_passe = input("Identifiant : ").strip(), getpass.getpass("Mot de passe : ")
+    if not identifiant or not mot_de_passe:
+        raise Bloque("Saisie vide : rien n'a été modifié.")
+    anciens = SECRET.read_bytes() if SECRET.exists() else None
+    garder_identifiants(identifiant, mot_de_passe)
     try:
         essai()
     except Bloque as e:
-        if str(e).startswith("Connexion refusée"):  # mauvais mot de passe : rien n'est gardé
-            SECRET.unlink(missing_ok=True)
+        if str(e).startswith("Connexion refusée"):  # mauvais mot de passe : on remet les précédents
+            if anciens:
+                SECRET.write_bytes(anciens)
+            else:
+                SECRET.unlink()
         raise
     planifier()
     print("\nInstallé. La fenêtre de choix s'ouvrira le 29/01 à 12:00 (ou lancez « choisir » avant).")
@@ -424,6 +580,8 @@ if __name__ == "__main__":
     action = sys.argv[1] if len(sys.argv) > 1 else ""
     if action not in actions:
         sys.exit(__doc__)
+    if sys.stdout:
+        sys.stdout.reconfigure(errors="replace")  # un caractère inaffichable ne doit pas arrêter le programme
     try:
         actions[action]()
     except Exception as e:

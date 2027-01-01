@@ -15,7 +15,6 @@ Avant de l'utiliser, vérifiez que votre lycée autorise les inscriptions automa
 ## Installation
 
 Placez le programme dans un dossier qui ne contient rien d'autre, car il y supprime ses propres fichiers à la fin.
-Le chemin du dossier ne doit pas contenir d'apostrophe.
 
 1. Récupérez le code (bouton **Code > Download ZIP** sur GitHub, ou `git clone`).
 2. Ouvrez PowerShell dans le dossier.
