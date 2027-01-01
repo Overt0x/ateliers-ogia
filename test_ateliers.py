@@ -1,5 +1,6 @@
 """python test_ateliers.py : tout le parcours sur un faux site local, sans toucher au vrai ni à Windows."""
 import datetime as dt
+import email.utils
 import http.server
 import json
 import pathlib
@@ -13,7 +14,8 @@ import urllib.parse
 ICI = pathlib.Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 
-ETAT = {"ouverture": 0.0, "inscrits": set(), "complet": set(), "demandes": 0, "sessions": 0, "valide": True, "pannes": 0, "premiere": None}
+ETAT = {"ouverture": 0.0, "inscrits": set(), "complet": set(), "demandes": 0, "sessions": 0, "valide": True, "pannes": 0, "pannes_connexion": 0, "lent": None, "apercu": False}
+DECALAGE = 7.37  # secondes d'avance du serveur sur le PC
 CARTE = ('<a id="{id}" class="item ins_sel " onClick="inscription2(\'7\',\'{per}\',{id},1)"><div><div class="content"><div class="{id} header">Atelier &#039;{id}&#039;</div>'
          '<div class="description" style="x">Prof {id}</div><div class="ui label infolab" data-content="Cet atelier dure {h} Heure"></div></div></div></a>')
 OFFRE = {"B": [(545, 1)], "D": [(606, 1), (159, 1)], "G": [(463, 2)], "H": [(479, 1)], "K": [(999, 1)], "N": [(888, 1)]}
@@ -24,6 +26,9 @@ class Faux(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+    def date_time_string(self, timestamp=None):
+        return email.utils.formatdate(time.time() + DECALAGE, usegmt=True)
 
     def repondre(self, corps, code=200, entetes=()):
         self.send_response(code)
@@ -40,6 +45,9 @@ class Faux(http.server.BaseHTTPRequestHandler):
         donnees = dict(urllib.parse.parse_qsl(self.rfile.read(taille).decode()))
         connecte = "session=ok" in self.headers.get("Cookie", "")
         if url.path == "/api/":
+            if ETAT["pannes_connexion"]:
+                ETAT["pannes_connexion"] -= 1
+                return self.repondre("surcharge", 503)
             if (donnees.get("login"), donnees.get("pass")) != ("essai", "secret é"):
                 return self.repondre(json.dumps({"error": True}))
             ETAT["sessions"] += 1
@@ -57,22 +65,26 @@ class Faux(http.server.BaseHTTPRequestHandler):
             p = q["periode"]
             cases = "".join(f"<i onClick=\"view({i},'{per}')\"></i>" if per[0] == p else "" for i, per in ETAT["inscrits"])
             cases += "".join(f"<i onClick=\"inscription('7','{p}{c}',1)\"></i>" for c in OFFRE if not any(per == p + c for _, per in ETAT["inscrits"]))
+            if ETAT["apercu"]:  # la grille cite des ateliers sans que l'élève y soit inscrit
+                cases += f"<i onClick=\"view(545,'{p}B')\"></i><i onClick=\"view(606,'{p}D')\"></i><i onClick=\"view(159,'{p}D')\"></i>"
             return self.repondre(cases)
         if url.path == "/choix.php":
             per = q["per"]
             return self.repondre('<div class="ui blue label" style="a">Aide</div>' + "".join(CARTE.format(id=i, per=per, h=h) for i, h in OFFRE.get(per[1], [])))
         if url.path == "/sql-fct/insc2sql.php":
             ETAT["demandes"] += 1
-            time.sleep(0.4)  # lenteur mesurée sur le vrai site
+            arrivee = time.time() + DECALAGE
+            time.sleep(3 if donnees["per"] == ETAT["lent"] else 0.37)  # lenteur mesurée sur le vrai site
             if ETAT["pannes"] > 0:
                 ETAT["pannes"] -= 1
                 return self.repondre("surcharge", 503)
-            if time.time() < ETAT["ouverture"]:
+            if arrivee < ETAT["ouverture"]:
+                ETAT["trop_tot"] = ETAT.get("trop_tot", 0) + 1
                 return self.repondre("x@@@Les inscriptions ne sont pas ouvertes")
             if donnees["id"] in ETAT["complet"]:
                 return self.repondre("x@@@Atelier complet")
             ETAT["inscrits"].add((donnees["id"], donnees["per"]))
-            ETAT["derniere"] = time.time()
+            ETAT.setdefault("arrivees", {})[donnees["per"]] = arrivee - ETAT["ouverture"]
             return self.repondre("ok")
         # Connecté, l'accueil contient lui aussi un renvoi vers login.php : le bouton de déconnexion.
         return self.repondre('<script>function quitter() { window.location.href = "login.php?exp=1"; }</script>' + "<p>accueil</p>" * 200)
@@ -103,9 +115,18 @@ with tempfile.TemporaryDirectory() as tmp:
 
     site = a.Site()
     site.connexion()
-    liste = site.catalogue(site.eleve())
+    liste = site.catalogue()
     assert {x["per"][0] for x in liste} == {"5", "6"} and {"999", "888"} <= {x["id"] for x in liste}, "jeudi et vendredi inclus"
-    assert liste[0]["titre"] == "Atelier '545'" and liste[0]["prof"] == "Prof 545" and liste[0]["categorie"] == "Aide"
+    assert liste[0]["titre"] == "Atelier '545'" and liste[0]["prof"] == "Prof 545"
+
+    # L'heure du serveur : précise, jamais en avance, insensible à une correction de l'horloge du PC.
+    site.caler_horloge(float("inf"))
+    erreur = site.maintenant() - (time.time() + DECALAGE)
+    print(f"Erreur sur l'heure du serveur : {erreur * 1000:.0f} ms")
+    assert -0.1 < erreur <= 0.005
+    vraie_heure, time.time = time.time, lambda: vraie_heure() + 3
+    assert abs(site.maintenant() - (vraie_heure() + DECALAGE) - erreur) < 0.02
+    time.time = vraie_heure
 
     def prendre(per, ident):
         return next(x for x in liste if x["per"] == per and x["id"] == ident)
@@ -131,26 +152,25 @@ with tempfile.TemporaryDirectory() as tmp:
 
     assert a.fenetre(liste, [], cocher) == bons
 
+    def relancer(dans=2, **etat):
+        ETAT.update(inscrits=set(), complet=set(), ouverture=time.time() + DECALAGE + dans, sessions=0, valide=True, pannes=0,
+                    pannes_connexion=0, lent=None, apercu=False, arrivees={}, demandes=0, trop_tot=0)
+        ETAT.update(etat)
+        a.OUVERTURE = dt.datetime.fromtimestamp(ETAT["ouverture"], dt.timezone.utc)
+
     # Refus d'abord : un atelier complet, le programme reste.
     a.CHOIX.write_text(json.dumps(bons), encoding="utf-8")
-    ETAT["complet"] = {"159"}
-    ETAT["ouverture"] = time.time() + 4
-    a.OUVERTURE = dt.datetime.fromtimestamp(ETAT["ouverture"], dt.timezone.utc)
+    relancer(complet={"159"})
     a.inscrire(duree=6)
     assert messages[-1][0] == "Inscription incomplète" and "Atelier complet" in messages[-1][1]
     assert len(ETAT["inscrits"]) == 3 and a.SECRET.exists() and not commandes
-
-    def relancer(**etat):
-        ETAT.update(inscrits=set(), complet=set(), ouverture=time.time() + 4, sessions=0, valide=True, pannes=0)
-        ETAT.update(etat)
-        a.OUVERTURE = dt.datetime.fromtimestamp(ETAT["ouverture"], dt.timezone.utc)
 
     attendu = {(x["id"], x["per"]) for x in bons}
     vrai_effacer, a.effacer = a.effacer, lambda: []
 
     # Session qui expire juste avant l'ouverture : reconnexion, puis inscription.
     relancer()
-    threading.Timer(3.5, lambda: ETAT.update(valide=False)).start()
+    threading.Timer(1.5, lambda: ETAT.update(valide=False)).start()
     a.inscrire(duree=15)
     assert ETAT["inscrits"] == attendu and ETAT["sessions"] == 2, "reconnexion après expiration"
 
@@ -159,8 +179,30 @@ with tempfile.TemporaryDirectory() as tmp:
     a.inscrire(duree=15)
     assert ETAT["inscrits"] == attendu and ETAT["sessions"] == 1, "surcharge passagère"
 
+    # Un atelier dont la réponse traîne ne retarde pas les autres, même refusés une première fois.
+    relancer(lent="5B", pannes=3)
+    a.inscrire(duree=15)
+    assert ETAT["inscrits"] == attendu and max(v for k, v in ETAT["arrivees"].items() if k != "5B") < 2.5, ETAT["arrivees"]
+
+    # Lancé en retard, réseau pas encore prêt : on insiste.
+    relancer(dans=-60, pannes_connexion=1)
+    a.inscrire(duree=15)
+    assert ETAT["inscrits"] == attendu, "premier échec de connexion après l'ouverture"
+
+    # Journal inaccessible : l'inscription continue.
+    vrai_journal, a.JOURNAL = a.JOURNAL, copie
+    relancer()
+    a.inscrire(duree=8)
+    assert ETAT["inscrits"] == attendu
+    a.JOURNAL = vrai_journal
+
+    # La grille cite les ateliers avant l'ouverture : ce n'est pas une inscription, les demandes partent quand même.
+    relancer(apercu=True)
+    a.inscrire(duree=8)
+    assert ETAT["inscrits"] == attendu
+
     # Relance alors que tout est déjà fait : aucune demande.
-    relancer(inscrits=set(attendu), demandes=0)
+    relancer(dans=-60, inscrits=set(attendu))
     a.inscrire(duree=5)
     assert ETAT["demandes"] == 0 and messages[-1][0] == "Ateliers réservés"
 
@@ -173,6 +215,14 @@ with tempfile.TemporaryDirectory() as tmp:
         raise AssertionError("saisie vide acceptée")
     except a.Bloque:
         pass
+    # Coupure pendant l'installation : les anciens identifiants restent.
+    builtins.input, a.getpass.getpass = (lambda _: "essai"), (lambda _: "faux")
+    relancer(pannes_connexion=1)
+    try:
+        a.installer()
+        raise AssertionError("installation acceptée sans vérification")
+    except OSError:
+        pass
     builtins.input = vraie_saisie
     assert a.SECRET.read_bytes() == avant
 
@@ -184,9 +234,9 @@ with tempfile.TemporaryDirectory() as tmp:
     (copie / "README.md").write_text("un autre projet")
     a.inscrire(duree=8)
     assert ETAT["inscrits"] == attendu
-    retard = ETAT["derniere"] - ETAT["ouverture"]
-    print(f"Dernière inscription {retard:.2f} s après l'ouverture (serveur : 0,4 s par demande)")
-    assert retard < 2
+    retard = max(ETAT["arrivees"].values())
+    print(f"Dernière demande reçue {retard * 1000:.0f} ms après l'ouverture, {ETAT['trop_tot']} partie trop tôt")
+    assert retard < 1.5 and not ETAT["trop_tot"]
     assert messages[-1][0] == "Ateliers réservés"
     assert [c[3] for c in commandes] == list(a.TACHES.values()), "les deux tâches Windows sont supprimées"
     assert {p.name for p in copie.iterdir()} == {"fichier-a-moi.txt", ".git", "README.md"}, "rien d'étranger au programme n'est supprimé"
@@ -196,6 +246,12 @@ with tempfile.TemporaryDirectory() as tmp:
     objet = copie / ".git" / "objet"
     objet.write_text("x")
     objet.chmod(0o444)
+    with a.SECRET.open("wb"):  # fichier tenu par un autre programme : il faut le dire
+        try:
+            a.tout_effacer()
+            raise AssertionError("suppression incomplète passée sous silence")
+        except SystemExit as e:
+            assert "identifiants.bin" in str(e)
     assert a.effacer() == [] and not copie.exists()
 
 serveur.shutdown()
