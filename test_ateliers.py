@@ -16,7 +16,7 @@ sys.dont_write_bytecode = True
 ETAT = {"ouverture": 0.0, "inscrits": set(), "complet": set(), "demandes": 0, "sessions": 0}
 CARTE = ('<a id="{id}" class="item ins_sel " onClick="inscription2(\'7\',\'{per}\',{id},1)"><div><div class="content"><div class="{id} header">Atelier &#039;{id}&#039;</div>'
          '<div class="description" style="x">Prof {id}</div><div class="ui label infolab" data-content="Cet atelier dure {h} Heure"></div></div></div></a>')
-OFFRE = {"B": [(545, 1)], "D": [(606, 1), (159, 1)], "G": [(463, 2)], "H": [(479, 1)], "K": [(999, 1)]}
+OFFRE = {"B": [(545, 1)], "D": [(606, 1), (159, 1)], "G": [(463, 2)], "H": [(479, 1)], "K": [(999, 1)], "N": [(888, 1)]}
 
 
 class Faux(http.server.BaseHTTPRequestHandler):
@@ -90,7 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
     site = a.Site()
     site.connexion()
     liste = site.catalogue(site.eleve())
-    assert {x["per"][0] for x in liste} == {"5", "6"} and not any(x["id"] == "999" for x in liste), "jeudi exclu"
+    assert {x["per"][0] for x in liste} == {"5", "6"} and {"999", "888"} <= {x["id"] for x in liste}, "jeudi et vendredi inclus"
     assert liste[0]["titre"] == "Atelier '545'" and liste[0]["prof"] == "Prof 545" and liste[0]["categorie"] == "Aide"
 
     def prendre(per, ident):
@@ -98,13 +98,21 @@ with tempfile.TemporaryDirectory() as tmp:
 
     bons = [prendre("5B", "545"), prendre("5D", "606"), prendre("6B", "545"), prendre("6D", "159")]
     assert a.verifier(bons) is None
-    assert "cochez" in a.verifier(bons[:3])
+    assert "cochez" in a.verifier(bons[:3]), "moins de 2 sur une période"
+    plus = [prendre("5G", "463"), prendre("5K", "999")]
+    assert a.verifier(bons + plus) is None, "4 par période acceptés"
+    assert "cochez" in a.verifier(bons + plus + [prendre("5N", "888")]), "5 refusés"
+    assert a.creneau("5K") == "Jeudi 16h55" and a.creneau("5N") == "Vendredi 16h55"
+    long_du_soir = {"per": "5C", "heures": 2}
+    assert a.verifier([long_du_soir, prendre("5D", "606"), *bons[2:]]) is None, "un atelier du soir ne déborde pas sur le lendemain"
     assert "chevauchent" in a.verifier([prendre("5G", "463"), prendre("5H", "479"), *bons[2:]])
 
     # La fenêtre : cocher quatre cases et enregistrer.
     def cocher(racine, cases, enregistrer):
         for coche, x in cases:
             coche.set(x in bons)
+        racine.update_idletasks()
+        assert racine.winfo_reqheight() <= racine.winfo_screenheight(), "le bouton reste à l'écran"
         racine.after(200, enregistrer)
 
     assert a.fenetre(liste, [], cocher) == bons
@@ -129,4 +137,4 @@ with tempfile.TemporaryDirectory() as tmp:
     assert [p.name for p in copie.iterdir()] == ["fichier-a-moi.txt"], "seuls les fichiers du programme sont supprimés"
 
 serveur.shutdown()
-print("OK : choix, chevauchements, jeudi exclu, inscription à l'heure, refus signalé, suppression limitée au programme.")
+print("OK : choix, chevauchements, jeudi et vendredi inclus, inscription à l'heure, refus signalé, suppression limitée au programme.")

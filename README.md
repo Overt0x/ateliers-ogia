@@ -1,7 +1,7 @@
 # Ateliers OGIA : inscription automatique aux périodes 5 et 6
 
 Programme Windows qui vous inscrit à vos ateliers dès l'ouverture, le **30/01/2027 à 12:00**, puis se supprime de
-votre PC. Vous choisissez 2 ateliers pour la période 5 et 2 pour la période 6, du lundi au mercredi.
+votre PC. Vous choisissez de 2 à 4 ateliers pour la période 5 et de 2 à 4 pour la période 6, du lundi au vendredi.
 
 Avant de l'utiliser, vérifiez que votre lycée autorise les inscriptions automatiques : il pourrait annuler les vôtres.
 
@@ -38,7 +38,7 @@ La liste est visible avant l'ouverture des inscriptions. Vous pouvez choisir tou
 python ateliers.py choisir
 ```
 
-Une fenêtre affiche les ateliers par période et par créneau. Cochez-en 2 par période, puis cliquez sur
+Une fenêtre affiche les ateliers par période et par créneau. Cochez-en de 2 à 4 par période, puis cliquez sur
 **Enregistrer mes choix**. Deux ateliers d'une même période ne peuvent pas se chevaucher.
 
 La même fenêtre s'ouvre toute seule le **29/01 à 12:00**. Pour garder vos choix, fermez-la. Pour les changer,
@@ -46,7 +46,7 @@ modifiez les cases et enregistrez.
 
 ## Le jour de l'ouverture
 
-À 11:55, le programme se connecte, attend 12:00 à l'heure du serveur, envoie vos quatre inscriptions, puis vérifie
+À 11:55, le programme se connecte, attend 12:00 à l'heure du serveur, envoie toutes vos inscriptions, puis vérifie
 qu'elles figurent dans votre grille.
 
 Le PC doit être :
@@ -57,7 +57,7 @@ Le PC doit être :
 
 | Résultat | Ce qui se passe |
 |---|---|
-| Les 4 inscriptions sont confirmées | Un message les liste. Les tâches, les identifiants et les fichiers du programme sont supprimés. |
+| Toutes vos inscriptions sont confirmées | Un message les liste. Les tâches, les identifiants et les fichiers du programme sont supprimés. |
 | Il en manque au moins une | Un message indique lesquelles faire à la main. Rien n'est supprimé. |
 
 Si le site demande sa vérification anti-robot, le programme ne la contourne pas : il vous prévient et vous vous
@@ -85,8 +85,8 @@ La suppression ne concerne que ce PC. Une copie publiée sur GitHub reste en lig
 
 ## Réutiliser pour d'autres périodes
 
-Les réglages sont en tête de `ateliers.py` : `OUVERTURE` (date et heure), `PERIODES`, `PAR_PERIODE` et `CRENEAUX`
-(les lettres A à I correspondent à lundi, mardi et mercredi). Relancez `installer` après toute modification.
+Les réglages sont en tête de `ateliers.py` : `OUVERTURE` (date et heure), `PERIODES`, `MINIMUM`, `MAXIMUM` et
+`CRENEAUX` (trois lettres par jour, de A à O pour lundi à vendredi). Relancez `installer` après toute modification.
 
 ## Tester sans toucher au vrai site
 

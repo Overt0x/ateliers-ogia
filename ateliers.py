@@ -2,7 +2,7 @@
 """Inscription aux ateliers OGIA (périodes 5 et 6), puis suppression de ce programme.
 
   python ateliers.py installer   saisie des identifiants (masquée), vérification, création des tâches Windows
-  python ateliers.py choisir     fenêtre de choix : 2 ateliers par période (tâche du 29/01 à 12:00)
+  python ateliers.py choisir     fenêtre de choix : 2 à 4 ateliers par période (tâche du 29/01 à 12:00)
   python ateliers.py inscrire    attend l'ouverture et inscrit (tâche du 30/01 à 11:55)
   python ateliers.py essai       connexion et lecture des ateliers, sans rien inscrire
   python ateliers.py effacer     supprime les tâches et les fichiers de ce programme
@@ -32,10 +32,10 @@ OGIA = "https://steloi.ogia.fr"
 # 30/01/27 à 12:00, heure de Paris (UTC+1 en hiver).
 OUVERTURE = dt.datetime(2027, 1, 30, 12, 0, tzinfo=dt.timezone(dt.timedelta(hours=1)))
 PERIODES = ("5", "6")
-PAR_PERIODE = 2
-# Créneaux gardés : lundi à mercredi (J à L = jeudi, M à O = vendredi).
-CRENEAUX = "ABCDEFGHI"
-JOURS = ("Lundi", "Mardi", "Mercredi")
+MINIMUM, MAXIMUM = 2, 4  # ateliers par période
+# Trois créneaux par jour : A à C = lundi, D à F = mardi, ... M à O = vendredi.
+CRENEAUX = "ABCDEFGHIJKLMNO"
+JOURS = ("Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi")
 HEURES = ("16h05", "16h55", "17h55")
 TACHES = {"choisir": "Ateliers-OGIA-choix", "inscrire": "Ateliers-OGIA-inscription"}
 DOSSIER = pathlib.Path(__file__).resolve().parent
@@ -205,12 +205,12 @@ def verifier(selection):
     """Rend ce qui empêche d'enregistrer la sélection, ou None."""
     for periode in PERIODES:
         choisis = [a for a in selection if a["per"][0] == periode]
-        if len(choisis) != PAR_PERIODE:
-            return f"Période {periode} : cochez {PAR_PERIODE} ateliers ({len(choisis)} cochés)."
+        if not MINIMUM <= len(choisis) <= MAXIMUM:
+            return f"Période {periode} : cochez de {MINIMUM} à {MAXIMUM} ateliers ({len(choisis)} cochés)."
         pris = []
         for a in choisis:
-            debut = CRENEAUX.index(a["per"][1])
-            pris += range(debut, debut + a["heures"])
+            jour, heure = divmod(CRENEAUX.index(a["per"][1]), len(HEURES))
+            pris += [(jour, heure + h) for h in range(a["heures"])]
         if len(pris) != len(set(pris)):
             return f"Période {periode} : deux ateliers se chevauchent."
     return None
@@ -220,12 +220,21 @@ def fenetre(liste, deja, avant_boucle=None):
     import tkinter
     from tkinter import messagebox
     racine = tkinter.Tk()
-    racine.title(f"Ateliers : {PAR_PERIODE} par période")
+    racine.title(f"Ateliers : {MINIMUM} à {MAXIMUM} par période")
     racine.attributes("-topmost", True)
     cases, resultat = [], []
+    # La liste défile : avec cinq jours, elle dépasse la hauteur de l'écran.
+    toile = tkinter.Canvas(racine, highlightthickness=0)
+    barre = tkinter.Scrollbar(racine, orient="vertical", command=toile.yview)
+    contenu = tkinter.Frame(toile)
+    toile.create_window(0, 0, window=contenu, anchor="nw")
+    toile.configure(yscrollcommand=barre.set)
+    toile.grid(row=1, column=0)
+    barre.grid(row=1, column=1, sticky="ns")
+    racine.bind_all("<MouseWheel>", lambda e: toile.yview_scroll(-e.delta // 120, "units"))
     for colonne, periode in enumerate(PERIODES):
-        cadre = tkinter.LabelFrame(racine, text=f"Période {periode}", padx=8, pady=4)
-        cadre.grid(row=1, column=colonne, sticky="n", padx=8, pady=8)
+        cadre = tkinter.LabelFrame(contenu, text=f"Période {periode}", padx=8, pady=4)
+        cadre.grid(row=0, column=colonne, sticky="n", padx=8, pady=8)
         dernier = None
         for a in (x for x in liste if x["per"][0] == periode):
             if a["per"] != dernier:
@@ -246,6 +255,9 @@ def fenetre(liste, deja, avant_boucle=None):
             racine.destroy()
 
     tkinter.Button(racine, text="Enregistrer mes choix", command=enregistrer, padx=20, pady=6).grid(row=0, column=0, columnspan=2, pady=(10, 0))
+    contenu.update_idletasks()
+    hauteur = min(contenu.winfo_reqheight(), racine.winfo_screenheight() - 200)
+    toile.configure(width=contenu.winfo_reqwidth(), height=hauteur, scrollregion=(0, 0, contenu.winfo_reqwidth(), contenu.winfo_reqheight()), yscrollincrement=30)
     if avant_boucle:
         avant_boucle(racine, cases, enregistrer)
     racine.mainloop()
@@ -404,7 +416,7 @@ def essai():
     site = Site()
     site.connexion()
     liste = site.catalogue(site.eleve())
-    noter(f"Lecture réussie : {len(liste)} propositions pour les périodes 5 et 6 (lundi à mercredi). Aucune inscription.")
+    noter(f"Lecture réussie : {len(liste)} propositions pour les périodes 5 et 6 (lundi à vendredi). Aucune inscription.")
 
 
 if __name__ == "__main__":
