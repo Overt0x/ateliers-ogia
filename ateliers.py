@@ -192,9 +192,11 @@ class Site:
         return time.time() + ((bas + haut) / 2 if haut - bas < 60 else 0)
 
     def ogia(self, chemin, donnees=None):
-        """Une page d'OGIA. Session expirée : le site répond 200 avec un simple renvoi vers login.php."""
+        """Une page d'OGIA. Session expirée : le site répond 200 avec un simple renvoi vers login.php.
+
+        Seules les pages très courtes comptent : l'accueil normal a aussi un lien vers login.php (déconnexion)."""
         url, page = self.demander(f"{OGIA}/{chemin}", donnees)
-        if not url.startswith(OGIA) or "connexion.php" in url or "login.php" in url or re.search(r"location\.href\s*=\s*[\"']login\.php", page):
+        if not url.startswith(OGIA) or "connexion.php" in url or "login.php" in url or (len(page) < 500 and "login.php" in page):
             raise SessionPerdue("session OGIA expirée")
         return page
 

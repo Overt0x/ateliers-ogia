@@ -50,6 +50,8 @@ class Faux(http.server.BaseHTTPRequestHandler):
         if not connecte:
             return self.repondre("", 302, [("Location", "/sso-login.php?ext=ogia")])
         if not ETAT["valide"]:  # réponse réelle d'OGIA quand la session a expiré
+            if url.path == "/etudiant.php":
+                return self.repondre('<meta http-equiv="refresh" content="0; URL=login.php?exp=1">')
             return self.repondre('<script> window.location.href = "login.php?exp=1";</script>')
         if url.path == "/semaine.php":
             p = q["periode"]
@@ -72,7 +74,8 @@ class Faux(http.server.BaseHTTPRequestHandler):
             ETAT["inscrits"].add((donnees["id"], donnees["per"]))
             ETAT["derniere"] = time.time()
             return self.repondre("ok")
-        return self.repondre("accueil")
+        # Connecté, l'accueil contient lui aussi un renvoi vers login.php : le bouton de déconnexion.
+        return self.repondre('<script>function quitter() { window.location.href = "login.php?exp=1"; }</script>' + "<p>accueil</p>" * 200)
 
     do_GET = do_POST = traiter
 
